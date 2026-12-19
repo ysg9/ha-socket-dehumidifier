@@ -1,0 +1,105 @@
+"""
+How It Works
+• Quiet Hours Window (22:30 to 08:00): Adjust the after, before, and at timestamps to match your schedule. If you empty the tank at 7:00 AM and turn the humidifier back on before 8:00 AM, the resumed trigger fires, cancels the morning push alert via mode: restart, and dismisses the persistent alert.
+• Two-Way Cleanup: Whether you tap Tank Emptied (Resume) on your phone or toggle the humidifier on from a wall tablet/dashboard, the resumed trigger dismisses both the Home Assistant persistent notification and the mobile notification (clear_notification).
+• Dashboard Card Tip: Because tank_full_tripped is exposed directly as an attribute on humidifier.living_room_dehumidifier, you can also show a conditional banner card on your Lovelace dashboard using a State condition on humidifier.living_room_dehumidifier (attribute: tank_full_tripped, state: true).
+"""
+
+alias: "Dehumidifier Tank Full Notification"
+description: "Sends a persistent alert and mobile notification with quiet hours and auto-dismissal"
+mode: restart
+
+triggers:
+  - trigger: state
+    entity_id: humidifier.living_room_dehumidifier
+    attribute: tank_full_tripped
+    from: false
+    to: true
+    id: tripped
+
+  - trigger: state
+    entity_id: humidifier.living_room_dehumidifier
+    to: "on"
+    id: resumed
+
+conditions: []
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: tripped
+        sequence:
+          - variables:
+              resume_action: "RESUME_DEHUMIDIFIER_{{ context.id }}"
+              notification_id: "dehumidifier_tank_full"
+              friendly_name: "{{ state_attr('humidifier.living_room_dehumidifier', 'friendly_name') }}"
+
+          # 1. Immediately create a persistent sidebar/dashboard alert
+          - action: persistent_notification.create
+            data:
+              notification_id: "{{ notification_id }}"
+              title: "{{ friendly_name }} - Tank Full"
+              message: >
+                The dehumidifier was shut off because the water tank is full.
+                Empty the tank and turn the entity back on to resume.
+
+          # 2. If triggered during quiet hours (22:30 - 08:00), wait until 08:00
+          #    Aborts automatically if the humidifier is turned back on before morning
+          - if:
+              - condition: time
+                after: "22:30:00"
+                before: "08:00:00"
+            then:
+              - wait_for_trigger:
+                  - trigger: time
+                    at: "08:00:00"
+                  - trigger: state
+                    entity_id: humidifier.living_room_dehumidifier
+                    to: "on"
+              - if:
+                  - condition: state
+                    entity_id: humidifier.living_room_dehumidifier
+                    state: "on"
+                then:
+                  - stop: "Dehumidifier was already resumed during quiet hours"
+
+          # 3. Send actionable mobile push notification
+          - action: notify.notify
+            data:
+              title: "{{ friendly_name }} Tank Full"
+              message: "{{ friendly_name }} has been shut off because the water tank is full."
+              data:
+                tag: "{{ notification_id }}"
+                actions:
+                  - action: "{{ resume_action }}"
+                    title: "Tank Emptied (Resume)"
+
+          # 4. Wait for the user to tap the mobile notification action button
+          - wait_for_trigger:
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: "{{ resume_action }}"
+            timeout:
+              hours: 24
+            continue_on_timeout: false
+
+          - action: humidifier.turn_on
+            target:
+              entity_id: humidifier.living_room_dehumidifier
+
+      # 5. Clean up alerts whenever the dehumidifier is turned back ON
+      - conditions:
+          - condition: trigger
+            id: resumed
+        sequence:
+          - action: persistent_notification.dismiss
+            data:
+              notification_id: "dehumidifier_tank_full"
+          - action: notify.notify
+            data:
+              message: "clear_notification"
+              data:
+                tag: "dehumidifier_tank_full"
+

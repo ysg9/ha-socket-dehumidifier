@@ -1,0 +1,10 @@
+{
+  "domain": "socket_dehumidifier",
+  "name": "Socket Dehumidifier",
+  "codeowners": [],
+  "dependencies": ["switch", "sensor"],
+  "documentation": "https://home-assistant.io",
+  "iot_class": "local_push",
+  "version": "1.0.0"
+}
+

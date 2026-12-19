@@ -1,0 +1,20 @@
+humidifier:
+  - platform: socket_dehumidifier
+    name: "Living Room Dehumidifier"
+    unique_id: living_room_socket_dehumidifier
+    socket_entity_id: switch.dehumidifier_smart_plug
+    sensor_entity_id: sensor.living_room_humidity
+    power_sensor_entity_id: sensor.dehumidifier_smart_plug_power
+    power_threshold: 30.0
+    tank_full_auto_off: true
+    tank_full_grace_period:
+      minutes: 1
+    target_humidity: 55
+    min_humidity: 35
+    max_humidity: 80
+    tolerance: 2.0
+    min_on_duration:
+      minutes: 2
+    min_off_duration:
+      minutes: 5
+

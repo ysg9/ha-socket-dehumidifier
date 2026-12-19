@@ -1,0 +1,2 @@
+"""The Socket Dehumidifier component."""
+

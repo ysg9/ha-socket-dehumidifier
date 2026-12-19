@@ -1,0 +1,39 @@
+"""
+How to Add It
+
+1. Open your dashboard in Home Assistant and click the Edit Dashboard (pencil) icon in the top-right corner.
+2. Click + Add Card, scroll to the bottom, and select Manual.
+3. Paste the YAML above (updating humidifier.living_room_dehumidifier if your entity ID differs) and click Save.
+
+Behavior
+
+• Hidden Normally: When tank_full_tripped is false, the card takes up zero space on your dashboard.
+• One-Tap Recovery: When the tank fills and trips auto-shutoff, the red banner appears. Tapping anywhere on the card or icon calls humidifier.turn_on, which clears tank_full_tripped, dismisses the card, and triggers the companion automation's cleanup sequence.
+"""
+
+type: conditional
+conditions:
+  - condition: state
+    entity: humidifier.living_room_dehumidifier
+    attribute: tank_full_tripped
+    state: true
+card:
+  type: tile
+  entity: humidifier.living_room_dehumidifier
+  name: Dehumidifier Tank Full — Tap to Resume
+  icon: mdi:cup-water
+  color: red
+  state_content:
+    - state
+    - current_humidity
+  tap_action:
+    action: perform-action
+    perform_action: humidifier.turn_on
+    target:
+      entity_id: humidifier.living_room_dehumidifier
+  icon_tap_action:
+    action: perform-action
+    perform_action: humidifier.turn_on
+    target:
+      entity_id: humidifier.living_room_dehumidifier
+
