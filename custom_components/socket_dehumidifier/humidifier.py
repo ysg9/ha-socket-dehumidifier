@@ -252,7 +252,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         """Update socket state."""
         cur_state = self.hass.states.get(self._attr_socket_entity_id)
         if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            _LOGGER.warning("update socket state: cannot get current state",
+            _LOGGER.warning("update socket state: cannot get current state")
             return
         socket_last_changed = cur_state.last_changed
         if state is None:
