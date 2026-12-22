@@ -1,0 +1,760 @@
+"""Support for a dehumidifier wrapping a switch (power socket) entity."""
+from datetime import datetime, timedelta
+import asyncio
+import logging
+import voluptuous as vol
+
+from homeassistant.components.humidifier import (
+    PLATFORM_SCHEMA,
+    HumidifierAction,
+    HumidifierDeviceClass,
+    HumidifierEntity,
+    HumidifierEntityFeature,
+)
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    CONF_NAME,
+    CONF_UNIQUE_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_ON,
+    STATE_OFF,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
+import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+)
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
+
+_LOGGER = logging.getLogger(__name__)
+
+CONF_SOCKET_ENTITY_ID = "socket_entity_id"
+CONF_SENSOR_POWER_ON = "sensor_power_on"
+CONF_SENSOR_POWER_OFF = "sensor_power_off"
+
+CONF_POWER_TOGGLE_PROTECT = "power_toggle_protect"
+CONF_POWER_TOGGLE_COUNTDOWN_ENTITY_ID = "power_toggle_countdown_entity_id"
+CONF_POWER_ON_DELAY = "power_on_delay"
+CONF_POWER_OFF_DELAY = "power_off_delay"
+
+CONF_POWER_SENSOR_ENTITY_ID = "power_sensor_entity_id"
+CONF_POWER_THRESHOLD = "power_threshold"
+
+CONF_TANK_FULL_AUTO_OFF = "tank_full_auto_off"
+CONF_TANK_FULL_GRACE_PERIOD = "tank_full_grace_period"
+
+CONF_SENSOR_ENTITY_ID = "sensor_entity_id"
+CONF_TARGET_HUMIDITY = "target_humidity"
+CONF_MIN_HUMIDITY = "min_humidity"
+CONF_MAX_HUMIDITY = "max_humidity"
+CONF_TOLERANCE = "tolerance"
+
+DEFAULT_NAME = "Socket Dehumidifier"
+DEFAULT_SENSOR_POWER_ON = False
+DEFAULT_SENSOR_POWER_OFF = False
+DEFAULT_POWER_TOGGLE_PROTECT = True
+DEFAULT_POWER_ON_DELAY = 120
+DEFAULT_POWER_OFF_DELAY = 120
+DEFAULT_POWER_THRESHOLD = 5
+DEFAULT_TANK_FULL_AUTO_OFF = True
+DEFAULT_TANK_FULL_GRACE_PERIOD = 60
+DEFAULT_TARGET_HUMIDITY = 50
+DEFAULT_MIN_HUMIDITY = 30
+DEFAULT_MAX_HUMIDITY = 80
+DEFAULT_TOLERANCE = 2.0
+
+MODE_DIRECT = "Direct"
+MODE_HYGROSTAT_ON = "Hygrostat on"
+MODE_HYGROSTAT_OFF = "Hygrostat off"
+MODE_HYGROSTAT_FULL = "Hygrostat on/off"
+
+PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
+    {
+        vol.Required(CONF_SOCKET_ENTITY_ID): cv.entity_id,
+
+        vol.Optional(CONF_SENSOR_ENTITY_ID): cv.entity_id,
+        vol.Optional(
+            CONF_SENSOR_POWER_ON, default=DEFAULT_SENSOR_POWER_ON
+        ): cv.boolean,
+        vol.Optional(
+            CONF_SENSOR_POWER_OFF, default=DEFAULT_SENSOR_POWER_OFF
+        ): cv.boolean,
+
+        vol.Optional(CONF_POWER_SENSOR_ENTITY_ID): cv.entity_id,
+        vol.Optional(CONF_POWER_THRESHOLD, default=DEFAULT_POWER_THRESHOLD): vol.All(
+            vol.Coerce(float), vol.Range(min=0.0)
+        ),
+
+        vol.Optional(CONF_NAME, default=DEFAULT_NAME): cv.string,
+        vol.Optional(CONF_UNIQUE_ID): cv.string,
+
+        vol.Optional(CONF_TARGET_HUMIDITY, default=DEFAULT_TARGET_HUMIDITY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=100)
+        ),
+        vol.Optional(CONF_MIN_HUMIDITY, default=DEFAULT_MIN_HUMIDITY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=100)
+        ),
+        vol.Optional(CONF_MAX_HUMIDITY, default=DEFAULT_MAX_HUMIDITY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=100)
+        ),
+        vol.Optional(CONF_TOLERANCE, default=DEFAULT_TOLERANCE): vol.All(
+            vol.Coerce(float), vol.Range(min=0.0, max=20.0)
+        ),
+
+        vol.Optional(
+            CONF_POWER_TOGGLE_PROTECT, default=DEFAULT_POWER_TOGGLE_PROTECT
+        ): cv.boolean,
+        vol.Optional(CONF_POWER_TOGGLE_COUNTDOWN_ENTITY_ID): cv.entity_id,
+        vol.Optional(CONF_POWER_ON_DELAY, default=DEFAULT_POWER_ON_DELAY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=21600)
+        ),
+        vol.Optional(CONF_POWER_OFF_DELAY, default=DEFAULT_POWER_OFF_DELAY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=21600)
+        ),
+
+        vol.Optional(
+            CONF_TANK_FULL_AUTO_OFF, default=DEFAULT_TANK_FULL_AUTO_OFF
+        ): cv.boolean,
+        vol.Optional(CONF_TANK_FULL_GRACE_PERIOD, default=DEFAULT_TANK_FULL_GRACE_PERIOD): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=120)
+        ),
+    }
+)
+
+async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
+    """Set up the Socket Dehumidifier platform."""
+    #_LOGGER.warning("Setting up the socket_dehumidifier platform")
+    async_add_entities(
+        [
+            SocketDehumidifier(
+                hass=hass,
+                name=config.get(CONF_NAME),
+                unique_id=config.get(CONF_UNIQUE_ID),
+                socket_entity_id=config.get(CONF_SOCKET_ENTITY_ID),
+                sensor_entity_id=config.get(CONF_SENSOR_ENTITY_ID),
+                sensor_power_on=config.get(CONF_SENSOR_POWER_ON),
+                sensor_power_off=config.get(CONF_SENSOR_POWER_OFF),
+                power_toggle_protect=config.get(CONF_POWER_TOGGLE_PROTECT),
+                power_toggle_countdown_entity_id=config.get(CONF_POWER_TOGGLE_COUNTDOWN_ENTITY_ID),
+                power_on_delay=config.get(CONF_POWER_ON_DELAY),
+                power_off_delay=config.get(CONF_POWER_OFF_DELAY),
+                power_sensor_entity_id=config.get(CONF_POWER_SENSOR_ENTITY_ID),
+                power_threshold=config.get(CONF_POWER_THRESHOLD),
+                tank_full_auto_off=config.get(CONF_TANK_FULL_AUTO_OFF),
+                tank_full_grace_period=config.get(CONF_TANK_FULL_GRACE_PERIOD),
+                target_humidity=config.get(CONF_TARGET_HUMIDITY),
+                min_humidity=config.get(CONF_MIN_HUMIDITY),
+                max_humidity=config.get(CONF_MAX_HUMIDITY),
+                tolerance=config.get(CONF_TOLERANCE),
+            )
+        ]
+    )
+
+
+class SocketDehumidifier(HumidifierEntity, RestoreEntity):
+    """Representation of a dehumidifier controlled via a smart socket."""
+
+    _attr_device_class = HumidifierDeviceClass.DEHUMIDIFIER
+    _attr_supported_features = HumidifierEntityFeature.MODES
+    _attr_available_modes = [
+        MODE_DIRECT,
+        MODE_HYGROSTAT_ON,
+        MODE_HYGROSTAT_OFF,
+        MODE_HYGROSTAT_FULL
+    ]
+
+    def __init__(
+        self, hass,
+        name,
+        unique_id,
+        socket_entity_id,
+        sensor_entity_id,
+        sensor_power_on,
+        sensor_power_off,
+        power_toggle_protect,
+        power_toggle_countdown_entity_id,
+        power_on_delay,
+        power_off_delay,
+        power_sensor_entity_id,
+        power_threshold,
+        tank_full_auto_off,
+        tank_full_grace_period,
+        target_humidity,
+        min_humidity,
+        max_humidity,
+        tolerance,
+    ):
+        """Initialize the dehumidifier."""
+        _LOGGER.debug("init dehumidifier")
+        self._attr_name = name
+        self._attr_unique_id = unique_id
+        self._attr_mode = MODE_DIRECT
+        self._socket_entity_id = socket_entity_id
+        self._socket_available = False
+        self._sensor_entity_id = sensor_entity_id
+        self._sensor_available = False
+        self._sensor_power_on = sensor_power_on
+        self._sensor_power_off = sensor_power_off
+        self._power_toggle_protect = True
+        self._power_toggle_countdown_entity_id = power_toggle_countdown_entity_id
+        self._power_toggle_countdown = None
+        self._power_on_delay = power_on_delay
+        self._power_off_delay = power_off_delay
+        self._power_sensor_entity_id = power_sensor_entity_id
+        self._power_sensor_available = False
+        self._power_threshold = power_threshold
+        self._tank_full_auto_off = tank_full_auto_off
+        self._tank_full_grace_period = tank_full_grace_period
+
+        self._attr_is_on = False
+        self._attr_current_humidity = None
+        self._attr_target_humidity = target_humidity
+        self._attr_min_humidity = min_humidity
+        self._attr_max_humidity = max_humidity
+        self._tolerance = tolerance
+
+        self._current_power = None
+        self._socket_active = None
+        self._tank_full_auto_off_tripped = False
+        self._last_toggle_time = None
+
+    async def async_added_to_hass(self):
+        """Run when entity is added to Home Assistant."""
+        await super().async_added_to_hass()
+        _LOGGER.debug(f"async_added_to_hass {self._attr_unique_id} {SocketDehumidifier._attr_supported_features}")
+
+        # track the MQTT entities to wait for them to initialize
+        entities_to_track = [self._socket_entity_id]
+        if self._sensor_entity_id:
+            entities_to_track.append(self._sensor_entity_id)
+        if self._power_sensor_entity_id:
+            entities_to_track.append(self._power_sensor_entity_id)
+        if self._power_toggle_countdown_entity_id:
+            entities_to_track.append(self._power_toggle_countdown_entity_id)
+        # register callback and react to state changes
+        self.async_on_remove(
+            async_track_state_change_event(
+                self.hass, entities_to_track, self._async_state_changed
+            )
+        )
+
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._attr_is_on = last_state.state == STATE_ON
+            saved_target = last_state.attributes.get("target_humidity")
+            if saved_target is not None:
+                self._attr_target_humidity = int(saved_target)
+            self._tank_full_auto_off_tripped = last_state.attributes.get("tank_full_auto_off_tripped", False)
+            self.async_write_ha_state()
+
+    @property
+    def _is_compressor_drawing_power(self):
+        """Return True if power sensor indicates active compressor load."""
+        if not self._power_sensor_entity_id or self._current_power is None:
+            return (self._socket_active == STATE_ON)
+        return self._current_power >= self._power_threshold
+
+    @property
+    def _is_low_power_standby(self):
+        """Return True when socket is ON but power draw is below threshold."""
+        return bool(
+            self._power_sensor_entity_id
+            and self._socket_active is not None
+            and self._socket_active == STATE_ON
+            and self._current_power is not None
+            and self._current_power < self._power_threshold
+        )
+
+    @property
+    def action(self):
+        """Return the current running action."""
+        if not self._attr_is_on:
+            return HumidifierAction.OFF
+        if (self._socket_active == STATE_ON) and self._is_compressor_drawing_power:
+            return HumidifierAction.DRYING
+        return HumidifierAction.IDLE
+
+    @property
+    def extra_state_attributes(self):
+        """Return extra attributes."""
+        attrs = {
+            "socket_state": self._socket_active,
+            "power_on_mode": "hygrostat" if (self._sensor_entity_id and self._sensor_power_on) else "direct",
+            "power_off_mode": "hygrostat" if (self._sensor_entity_id and self._sensor_power_off) else "direct",
+            "power_toggle_protect": self._power_toggle_protect,
+            "power_toggle_countdown": self._power_toggle_countdown,
+            "power_on_delay_secs": self._power_on_delay,
+            "power_off_delay_secs": self._power_off_delay,
+        }
+        if self._last_toggle_time is not None:
+            attrs["last_socket_toggle"] = self._last_toggle_time.isoformat()
+
+        if self._power_sensor_entity_id:
+            attrs["current_power_w"] = self._current_power
+            attrs["power_threshold_w"] = self._power_threshold
+            attrs["compressor_running"] = self._is_compressor_drawing_power
+            attrs["tank_full"] = self._is_low_power_standby
+            attrs["tank_full_auto_off_tripped"] = self._tank_full_auto_off_tripped
+
+        return attrs
+
+    async def async_set_mode(self, mode):
+        """Set new mode."""
+        if mode not in self._attr_available_modes:
+            raise ValueError("Unsupported mode: %s %s", self._attr_unique_id, mode)
+        self._attr_mode = mode
+        self.async_write_ha_state()
+
+    async def async_set_humidity(self, humidity):
+        """Set new target humidity."""
+        if humidity is None:
+            return
+        if humidity < self._attr_min_humidity or humidity > self._attr_max_humidity:
+            _LOGGER.warning("The target humidity value is out of min/max range")
+            return
+        self._attr_target_humidity = humidity
+        #await self._async_control_dehumidifier()
+        self.async_write_ha_state()
+
+    async def _async_get_state(self, entity_id):
+        """Get entity state."""
+        #_LOGGER.debug("get entity state: %s", entity_id)
+        cur_state = self.hass.states.get(entity_id)
+        if cur_state is None:
+            _LOGGER.warning("get entity state: failed for %s", entity_id)
+            return None
+        _LOGGER.warning("get entity state: %s is %s", entity_id, cur_state.state)
+        if entity_id == self._socket_entity_id:
+            self._socket_active = cur_state.state
+            self.async_write_ha_state()
+        return cur_state
+
+    async def _async_set_socket_toggle_countdown(self, delay):
+        """Set the socket toggle countdown."""
+        if not self._power_toggle_countdown_entity_id:
+            _LOGGER.warning("set socket countdown: failed, countdown entity_id not set")
+            return
+        _LOGGER.warning(
+            "set socket countdown: %s %d",
+            self._attr_unique_id,
+            delay
+        )
+        await self.hass.services.async_call(
+            domain="number",
+            service="set_value",
+            service_data={
+                "entity_id": self._power_toggle_countdown_entity_id,
+                "value": delay
+            },
+            blocking=False,
+        )
+        self._power_toggle_countdown = delay
+        self.async_write_ha_state()
+
+    async def _async_set_socket_state(self, turn_on):
+        """Trigger the socket."""
+        action = SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF
+        cur_state = await self._async_get_state(self._socket_entity_id)
+        if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.warning("set socket state: %s failed, cannot get current state", self._socket_entity_id)
+            return
+        if cur_state.state == STATE_ON and action == SERVICE_TURN_ON:
+            _LOGGER.warning(
+                "set socket state: %s set on (socket already on)",
+                self._attr_unique_id
+            )
+            self._socket_active = cur_state.state
+            self._last_toggle_time = cur_state.last_changed
+            self.async_write_ha_state()
+            await self._async_check_tank_full() # check tank when socket is on
+            await self._async_update_dehumidifier_state(socket_state=cur_state)
+            return
+
+        if cur_state.state == STATE_OFF and action == SERVICE_TURN_OFF:
+            _LOGGER.warning(
+                "set socket state: %s set off (socket already off)",
+                self._attr_unique_id
+            )
+            self._socket_active = cur_state.state
+            self._last_toggle_time = cur_state.last_changed
+            self._tank_full_auto_off_tripped = False # reset tank_full_auto_off_tripped
+            self.async_write_ha_state()
+            await self._async_update_dehumidifier_state(socket_state=cur_state)
+            return
+
+        _LOGGER.warning(
+            "set socket state: %s %s",
+            self._attr_unique_id,
+            action
+        )
+        # toggle the socket
+        await self.hass.services.async_call(
+            domain="switch",
+            service=action,
+            service_data={"entity_id": self._socket_entity_id},
+            blocking=False,
+        )
+        self._last_toggle_time = dt_util.utcnow()
+        if action == SERVICE_TURN_OFF:
+            self._tank_full_auto_off_tripped = False # reset tank_full_auto_off_tripped
+        self.async_write_ha_state()
+        if action == SERVICE_TURN_ON:
+            await asyncio.sleep(self._tank_full_grace_period)
+            await self._async_check_tank_full() # check tank when socket is on
+        #await self._async_update_dehumidifier_state()
+
+    async def async_turn_off(self, **kwargs):
+        """Disable the dehumidifier controller and optionally turn off the socket."""
+        _LOGGER.warning("service turn off: %s", self._attr_unique_id)
+
+        if not self._sensor_power_off:
+            # direct socket power off: dehumidifier off, socket off
+            cur_socket_state = await self._async_get_state(self._socket_entity_id)
+            # check if we can retrieve a usable socket state
+            if cur_socket_state is None or cur_socket_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning(
+                    "service turn_off: %s failed, cannot get socket state %s",
+                    self._attr_unique_id, self._socket_entity_id
+                )
+                return
+            # socket state retrieved, check if the socket is already off
+            if cur_socket_state.state == STATE_OFF:
+                _LOGGER.warning(
+                    "service turn_off: %s socket already off",
+                    self._attr_unique_id
+                )
+                return
+            else:
+                # turn the socket off
+                # is socket power toggle protected?
+                if self._power_toggle_protect:
+                    # use the socket countdown to toggle the power off
+                    await self._async_set_socket_toggle_countdown(self._power_off_delay)
+                else:
+                    # power off immediately
+                    await self._async_set_socket_state(False)
+
+        self._attr_is_on = False
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs):
+        """Enable the dehumidifier controller and optionally turn on the socket."""
+        _LOGGER.warning("service turn on: %s", self._attr_unique_id)
+
+        if not self._sensor_power_on:
+            # direct socket power on: dehumidifier on, socket on
+            cur_socket_state = await self._async_get_state(self._socket_entity_id)
+            # check if we can retrieve a usable socket state
+            if cur_socket_state is None or cur_socket_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning(
+                    "service turn_on: %s failed, cannot get socket state %s",
+                    self._attr_unique_id,
+                    self._socket_entity_id
+                )
+                return
+            # socket state retrieved, check if the socket is already on
+            if cur_socket_state.state == STATE_ON:
+                _LOGGER.warning(
+                    "service turn_on: %s socket already on",
+                    self._attr_unique_id
+                )
+                return
+            else:
+                # turn the socket on
+                # is socket power toggle protected?
+                if self._power_toggle_protect:
+                    # use the socket countdown to toggle the power on
+                    await self._async_set_socket_toggle_countdown(self._power_on_delay)
+                else:
+                    # power on immediately
+                    await self._async_set_socket_state(True)
+
+        self._attr_is_on = True
+        self.async_write_ha_state()
+
+    async def _async_update_sensor_state(self, state=None):
+        """Update current humidity from the tracked sensor."""
+        #_LOGGER.debug("update sensor state: %s", self._sensor_entity_id)
+        if not self._sensor_entity_id:
+            _LOGGER.debug("update sensor state failed: no sensor entity defined")
+            return
+        if state is None:
+            cur_state = await self._async_get_state(self._sensor_entity_id)
+            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning(
+                    "update sensor state failed: %s cannot get current state",
+                    self._sensor_entity_id
+                )
+                self._attr_current_humidity = None
+                self.async_write_ha_state()
+                return
+            sensor_state = cur_state.state
+        else:
+            sensor_state = state.state
+
+        try:
+            self._attr_current_humidity = float(sensor_state)
+            #_LOGGER.warning("update sensor state: %s humidity=%s",
+            #    self._sensor_entity_id,
+            #    self._attr_current_humidity
+            #)
+        except ValueError:
+            _LOGGER.warning("update sensor state: %s invalid humidity=%s",
+                self._sensor_entity_id,
+                sensor_state
+            )
+            self._attr_current_humidity = None
+        finally:
+            self.async_write_ha_state()
+
+    async def _async_update_power_sensor_state(self, state=None):
+        """Update current power wattage from power sensor."""
+        #_LOGGER.debug("update power sensor state: %s", self._power_sensor_entity_id)
+        if not self._power_sensor_entity_id:
+            _LOGGER.debug("update power sensor state failed: no power sensor entity defined")
+            return
+        if state is None:
+            cur_state = await self._async_get_state(self._power_sensor_entity_id)
+            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning(
+                    "update power sensor state failed: %s cannot get current state",
+                    self._power_sensor_entity_id
+                )
+                self._current_power = None
+                self.async_write_ha_state()
+                return
+            power_sensor_state = cur_state.state
+        else:
+            power_sensor_state = state.state
+
+        try:
+            self._current_power = float(power_sensor_state)
+            _LOGGER.warning("update power sensor state: %s power=%s",
+                self._power_sensor_entity_id,
+                self._current_power
+            )
+        except ValueError:
+            _LOGGER.warning("update power sensor state: %s invalid power=%s",
+                self._power_sensor_entity_id,
+                power_sensor_state
+            )
+            self._current_power = None
+        finally:
+            self.async_write_ha_state()
+
+    async def _async_update_power_toggle_countdown_state(self, state=None):
+        """Update current power wattage from power sensor."""
+        #_LOGGER.debug("update power toggle countdown state: %s", self._power_toggle_countdown_entity_id)
+        if not self._power_toggle_countdown_entity_id:
+            _LOGGER.debug("update power toggle countdown state failed: no power toggle countdown entity defined")
+            return
+        if state is None:
+            cur_state = await self._async_get_state(self._power_toggle_countdown_entity_id)
+            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning(
+                    "update power toggle countdown state failed: %s cannot get current state",
+                    self._power_toggle_countdown_entity_id
+                )
+                self._power_toggle_countdown = None
+                self.async_write_ha_state()
+                return
+            countdown_state = cur_state.state
+        else:
+            countdown_state = state.state
+
+        try:
+            self._power_toggle_countdown = int(countdown_state)
+            _LOGGER.warning("update power toggle countdown state: %s countdown=%s",
+                self._power_toggle_countdown_entity_id,
+                self._power_toggle_countdown
+            )
+        except ValueError:
+            _LOGGER.warning("update power toggle countdown state: %s invalid countdown=%s",
+                self._power_toggle_countdown_entity_id,
+                countdown_state
+            )
+            self._power_toggle_countdown = None
+        finally:
+            self.async_write_ha_state()
+
+    async def _async_update_dehumidifier_state(self, socket_state):
+        """Sync dehumidifer state to socket state."""
+        if socket_state.state == STATE_ON:
+            if self._sensor_power_on:
+                _LOGGER.warning(
+                    "sync dehumidifier state: %s hygrostat mode, no sync to %s",
+                    self.entity_id, socket_state.state
+                )
+                return
+            # update dehumidifer state to on
+            _LOGGER.warning(
+                "sync dehumidifier state: %s set to %s",
+                self.entity_id, socket_state.state
+            )
+            self._attr_is_on = True
+            self.async_write_ha_state()
+            return
+        if socket_state.state == STATE_OFF:
+            if self._sensor_power_off:
+                _LOGGER.warning(
+                    "sync dehumidifier state: %s hygrostat mode, no sync to %s",
+                    self.entity_id, socket_state.state
+                )
+                return
+            # update dehumidifer state to off
+            _LOGGER.warning(
+                "sync dehumidifier state: %s set to %s",
+                self.entity_id, socket_state.state
+            )
+            self._attr_is_on = False
+            self.async_write_ha_state()
+            return
+
+    async def _async_check_tank_full(self):
+        """Check if tank is full, turn off socket."""
+        # check socket state first
+        if self._socket_active is None or self._socket_active in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.warning(
+                "check tank full: %s, socket %s",
+                self._attr_unique_id,
+                self._socket_active
+            )
+            return
+        if self._socket_active != STATE_ON:
+            _LOGGER.warning("check tank full: %s, socket not on", self._attr_unique_id)
+            return
+        if self._is_low_power_standby and self._tank_full_auto_off:
+            if self._tank_full_auto_off_tripped:
+                _LOGGER.warning("check tank full: %s, tank is full, auto-off already tripped", self._attr_unique_id)
+                return
+            else:
+                _LOGGER.warning(
+                    "check tank full: %s, tank is full, trigger socket auto-off",
+                    self._attr_unique_id
+                )
+                self._tank_full_auto_off_tripped = True
+                self.async_write_ha_state()
+                # socket is on, toggle it off
+                # is socket power toggle protected?
+                #if self._power_toggle_protect:
+                #    # use the socket countdown to toggle the power off
+                #    await self._async_set_socket_toggle_countdown(self._power_off_delay)
+                #else:
+                #    # power off immediately
+                #    await self._async_set_socket_state(False)
+
+    @callback
+    async def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
+        """Handle state changes."""
+        entity_id = event.data["entity_id"]
+        old_state = event.data["old_state"]
+        new_state = event.data["new_state"]
+
+        if entity_id == self._socket_entity_id:
+            # handle socket state change
+            if old_state is None and new_state is None:
+                _LOGGER.warning("socket state change: %s no old/new state", entity_id)
+                return
+            if old_state is None and new_state is not None:
+                _LOGGER.warning("socket state change: %s init new state %s", entity_id, new_state.state)
+                if new_state.state == STATE_ON:
+                    await self._async_set_socket_state(True)
+                if new_state.state == STATE_OFF:
+                    await self._async_set_socket_state(False)
+                await self._async_update_power_sensor_state()
+                await self._async_update_dehumidifier_state(new_state)
+                return
+            if old_state is not None and new_state is None:
+                _LOGGER.warning("socket state change: %s unable to set new state", entity_id)
+                return
+            if old_state is not None and new_state.state == old_state.state:
+                _LOGGER.warning("socket state change: %s no change", entity_id)
+                await self._async_update_power_sensor_state()
+                return
+            if old_state is not None and new_state.state != old_state.state:
+                _LOGGER.warning("socket state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                if new_state.state == STATE_ON:
+                    await self._async_set_socket_state(True)
+                if new_state.state == STATE_OFF:
+                    await self._async_set_socket_state(False)
+                await self._async_update_power_sensor_state()
+                await self._async_update_dehumidifier_state(new_state)
+                return
+
+        if self._sensor_entity_id and entity_id == self._sensor_entity_id:
+            # handle sensor state change
+            if old_state is None and new_state is None:
+                _LOGGER.warning("sensor state change: %s no old/new state", entity_id)
+                return
+            if old_state is None and new_state is not None:
+                _LOGGER.warning("sensor state change: %s init new state %s", entity_id, new_state.state)
+                await self._async_update_sensor_state(new_state)
+                return
+            if old_state is not None and new_state is None:
+                _LOGGER.warning("sensor state change: %s unable to set new state", entity_id)
+                return
+            if old_state is not None and new_state == old_state:
+                _LOGGER.warning("sensor state change: %s no change", entity_id)
+                return
+            if old_state is not None and new_state != old_state:
+                _LOGGER.warning("sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                await self._async_update_sensor_state(new_state)
+                return
+
+        if self._power_sensor_entity_id and entity_id == self._power_sensor_entity_id:
+            # handle power sensor state change
+            if old_state is None and new_state is None:
+                _LOGGER.warning("power sensor state change: %s no old/new state", entity_id)
+                return
+            if old_state is None and new_state is not None:
+                _LOGGER.warning("power sensor state change: %s init new state %s", entity_id, new_state.state)
+                await self._async_update_power_sensor_state(new_state)
+                return
+            if old_state is not None and new_state is None:
+                _LOGGER.warning("power sensor state change: %s unable to set new state", entity_id)
+                return
+            if old_state is not None and new_state == old_state:
+                _LOGGER.warning("power sensor state change: %s no change", entity_id)
+                return
+            if old_state is not None and new_state != old_state:
+                _LOGGER.warning("power sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                await self._async_update_power_sensor_state(new_state)
+                return
+
+        if self._power_toggle_countdown_entity_id and entity_id == self._power_toggle_countdown_entity_id:
+            #domain = "number"
+            #domain_services = self.hass.services.async_services().get(domain, {})
+            #service_names = list(domain_services.keys())
+            #_LOGGER.warning("socket services: %s", service_names)
+            # handle socket countdown state change
+            if old_state is None and new_state is None:
+                _LOGGER.warning("socket countdown change: %s no old/new state", entity_id)
+                return
+            if old_state is None and new_state is not None:
+                _LOGGER.warning("socket countdown change: %s init new state %s", entity_id, new_state.state)
+                await self._async_update_power_toggle_countdown_state(new_state)
+                return
+            if old_state is not None and new_state is None:
+                _LOGGER.warning("socket countdown change: %s unable to set new state", entity_id)
+                return
+            if old_state is not None and new_state == old_state:
+                _LOGGER.warning("socket countdown change: %s no change", entity_id)
+                return
+            if old_state is not None and new_state != old_state:
+                _LOGGER.warning("socket countdown change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                await self._async_update_power_toggle_countdown_state(new_state)
+                return
+
+        #self.hass.async_create_task(self._async_control_dehumidifier())
+        self.async_write_ha_state()
