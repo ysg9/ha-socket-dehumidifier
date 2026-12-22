@@ -250,42 +250,61 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
     @callback
     async def _async_update_socket_state(self, state=None):
         """Update socket state."""
-        if state is not None:
-            socket_state = state
-        else:
+        if state is None:
             cur_state = self.hass.states.get(self._attr_socket_entity_id)
             if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 return
-            socket_state = cur_state.state
-        if socket_state:
-            if self._socket_active != socket_state:
-                service = SERVICE_TURN_ON if socket_state==STATE_ON else SERVICE_TURN_OFF
-                _LOGGER.warning("%s: perform service %s", self._attr_unique_id, service)
-                await self.hass.services.async_call(
-                    domain="switch",
-                    service=service,
-                    service_data={"entity_id": self._attr_socket_entity_id},
-                    blocking=False,
-                )
-                self._socket_active = socket_state
-                self._last_toggle_time = dt_util.utcnow()
-            elif self._last_toggle_time is None:
-                self._last_toggle_time = state.last_changed
+            socket_state = cur_state
+        else:
+            socket_state = state
+
+        if self._socket_active != socket_state.state:
+            # toggle the socket
+            service = SERVICE_TURN_ON if socket_state==STATE_ON else SERVICE_TURN_OFF
+            _LOGGER.warning("update socket state: %s toggle socket to %s",
+                self._attr_unique_id,
+                socket_state.state
+            )
+            await self.hass.services.async_call(
+                domain="switch",
+                service=service,
+                service_data={"entity_id": self._attr_socket_entity_id},
+                blocking=False,
+            )
+            self._socket_active = socket_state.state
+            self._last_toggle_time = dt_util.utcnow()
+        else:
+            _LOGGER.warning("update socket state: %s no change %s",
+                self._attr_unique_id,
+                socket_state.state
+            )
+            if self._last_toggle_time is None:
+                self._last_toggle_time = socket_state.last_changed
 
     @callback
-    async def _async_update_sensor_state(self):
+    async def _async_update_sensor_state(self, state=None):
         """Update current humidity from the tracked sensor."""
-        sensor_state = self.hass.states.get(self._attr_sensor_entity_id)
-        if sensor_state and sensor_state.state != STATE_UNKNOWN:
-            try:
-                self._current_humidity = float(sensor_state.state)
-            except ValueError:
-                _LOGGER.warning(
-                    "Invalid humidity reading from %s: %s",
-                    self._attr_sensor_entity_id,
-                    sensor_state.state,
-                )
-                self._current_humidity = None
+        if state is None:
+            cur_state = self.hass.states.get(self._attr_sensor_entity_id)
+            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                _LOGGER.warning("update sensor state failed: cannot get state")
+                return
+            sensor_state = cur_state
+        else:
+            sensor_state = state
+
+        try:
+            self._current_humidity = float(sensor_state.state)
+            _LOGGER.warning("update sensor state: %s humidity=%s",
+                self._attr_sensor_entity_id,
+                self._current_humidity
+            )
+        except ValueError:
+            self._current_humidity = None
+            _LOGGER.warning("update sendor state: %s invalid humidity=%s",
+                self._attr_sensor_entity_id,
+                sensor_state.state
+            )
 
     @callback
     async def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -297,14 +316,16 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 self._socket_available = False
                 return
             self._socket_available = True
-            await self._async_update_socket_state()
+            _LOGGER.warning(f"state changed: {entity_id} to {state.state}")
+            await self._async_update_socket_state(state)
         elif self._attr_sensor_entity_id and entity_id == self._attr_sensor_entity_id:
             state = self.hass.states.get(entity_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 self._sensor_available = False
                 return
             self._sensor_available = True
-            await self._async_update_sensor_state()
+            _LOGGER.warning(f"state changed: {entity_id} to {state.state}")
+            await self._async_update_sensor_state(state)
 
         #self.hass.async_create_task(self._async_control_dehumidifier())
         self.async_write_ha_state()
