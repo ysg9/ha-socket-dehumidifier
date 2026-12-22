@@ -250,20 +250,22 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
     @callback
     async def _async_update_socket_state(self, state=None):
         """Update socket state."""
+        cur_state = self.hass.states.get(self._attr_socket_entity_id)
+        if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.warning("update socket state: cannot get current state",
+            return
+        socket_last_changed = cur_state.last_changed
         if state is None:
-            cur_state = self.hass.states.get(self._attr_socket_entity_id)
-            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                return
-            socket_state = cur_state
+            socket_state = cur_state.state
         else:
             socket_state = state
 
-        if self._socket_active != socket_state.state:
+        if self._socket_active != socket_state:
             # toggle the socket
             service = SERVICE_TURN_ON if socket_state==STATE_ON else SERVICE_TURN_OFF
             _LOGGER.warning("update socket state: %s toggle socket to %s",
                 self._attr_unique_id,
-                socket_state.state
+                socket_state
             )
             await self.hass.services.async_call(
                 domain="switch",
@@ -271,30 +273,27 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 service_data={"entity_id": self._attr_socket_entity_id},
                 blocking=False,
             )
-            self._socket_active = socket_state.state
+            self._socket_active = socket_state
             self._last_toggle_time = dt_util.utcnow()
         else:
             _LOGGER.warning("update socket state: %s no change %s",
                 self._attr_unique_id,
-                socket_state.state
+                socket_state
             )
             if self._last_toggle_time is None:
-                self._last_toggle_time = socket_state.last_changed
+                self._last_toggle_time = socket_last_changed
 
     @callback
-    async def _async_update_sensor_state(self, state=None):
+    async def _async_update_sensor_state(self):
         """Update current humidity from the tracked sensor."""
-        if state is None:
-            cur_state = self.hass.states.get(self._attr_sensor_entity_id)
-            if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.warning("update sensor state failed: cannot get state")
-                return
-            sensor_state = cur_state
-        else:
-            sensor_state = state
+        cur_state = self.hass.states.get(self._attr_sensor_entity_id)
+        if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.warning("update sensor state failed: cannot get current state")
+            return
+        sensor_state = cur_state.state
 
         try:
-            self._current_humidity = float(sensor_state.state)
+            self._current_humidity = float(sensor_state)
             _LOGGER.warning("update sensor state: %s humidity=%s",
                 self._attr_sensor_entity_id,
                 self._current_humidity
@@ -303,7 +302,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             self._current_humidity = None
             _LOGGER.warning("update sendor state: %s invalid humidity=%s",
                 self._attr_sensor_entity_id,
-                sensor_state.state
+                sensor_state
             )
 
     @callback
@@ -317,7 +316,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 return
             self._socket_available = True
             _LOGGER.warning(f"state changed: {entity_id} to {state.state}")
-            await self._async_update_socket_state(state)
+            await self._async_update_socket_state()
         elif self._attr_sensor_entity_id and entity_id == self._attr_sensor_entity_id:
             state = self.hass.states.get(entity_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
@@ -325,7 +324,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 return
             self._sensor_available = True
             _LOGGER.warning(f"state changed: {entity_id} to {state.state}")
-            await self._async_update_sensor_state(state)
+            await self._async_update_sensor_state()
 
         #self.hass.async_create_task(self._async_control_dehumidifier())
         self.async_write_ha_state()
