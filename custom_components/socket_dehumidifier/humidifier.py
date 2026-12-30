@@ -58,7 +58,8 @@ CONF_SENSOR_ENTITY_ID = "sensor_entity_id"
 CONF_TARGET_HUMIDITY = "target_humidity"
 CONF_MIN_HUMIDITY = "min_humidity"
 CONF_MAX_HUMIDITY = "max_humidity"
-CONF_TOLERANCE = "tolerance"
+CONF_TOLERANCE_LOW = "tolerance_low"
+CONF_TOLERANCE_HIGH = "tolerance_high"
 
 DEFAULT_NAME = "Socket Dehumidifier"
 DEFAULT_SENSOR_POWER_ON = False
@@ -72,12 +73,13 @@ DEFAULT_TANK_FULL_GRACE_PERIOD = 60
 DEFAULT_TARGET_HUMIDITY = 50
 DEFAULT_MIN_HUMIDITY = 30
 DEFAULT_MAX_HUMIDITY = 80
-DEFAULT_TOLERANCE = 2.0
+DEFAULT_TOLERANCE_LOW = 2.0
+DEFAULT_TOLERANCE_HIGH = 15.0
 
-MODE_DIRECT = "Direct"
+MODE_DIRECT = "Direct control"
 MODE_HYGROSTAT_ON = "Hygrostat on"
 MODE_HYGROSTAT_OFF = "Hygrostat off"
-MODE_HYGROSTAT_FULL = "Hygrostat on/off"
+MODE_HYGROSTAT_ONOFF = "Hygrostat on/off"
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
@@ -108,7 +110,10 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(CONF_MAX_HUMIDITY, default=DEFAULT_MAX_HUMIDITY): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=100)
         ),
-        vol.Optional(CONF_TOLERANCE, default=DEFAULT_TOLERANCE): vol.All(
+        vol.Optional(CONF_TOLERANCE_LOW, default=DEFAULT_TOLERANCE_LOW): vol.All(
+            vol.Coerce(float), vol.Range(min=0.0, max=20.0)
+        ),
+        vol.Optional(CONF_TOLERANCE_HIGH, default=DEFAULT_TOLERANCE_HIGH): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=20.0)
         ),
 
@@ -156,7 +161,8 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
                 target_humidity=config.get(CONF_TARGET_HUMIDITY),
                 min_humidity=config.get(CONF_MIN_HUMIDITY),
                 max_humidity=config.get(CONF_MAX_HUMIDITY),
-                tolerance=config.get(CONF_TOLERANCE),
+                tolerance_low=config.get(CONF_TOLERANCE_LOW),
+                tolerance_high=config.get(CONF_TOLERANCE_HIGH),
             )
         ]
     )
@@ -171,7 +177,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         MODE_DIRECT,
         MODE_HYGROSTAT_ON,
         MODE_HYGROSTAT_OFF,
-        MODE_HYGROSTAT_FULL
+        MODE_HYGROSTAT_ONOFF
     ]
 
     def __init__(
@@ -193,7 +199,8 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         target_humidity,
         min_humidity,
         max_humidity,
-        tolerance,
+        tolerance_low,
+        tolerance_high,
     ):
         """Initialize the dehumidifier."""
         _LOGGER.debug("init dehumidifier")
@@ -201,9 +208,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         self._attr_unique_id = unique_id
         self._attr_mode = MODE_DIRECT
         self._socket_entity_id = socket_entity_id
-        self._socket_available = False
         self._sensor_entity_id = sensor_entity_id
-        self._sensor_available = False
         self._sensor_power_on = sensor_power_on
         self._sensor_power_off = sensor_power_off
         self._power_toggle_protect = True
@@ -212,18 +217,18 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         self._power_on_delay = power_on_delay
         self._power_off_delay = power_off_delay
         self._power_sensor_entity_id = power_sensor_entity_id
-        self._power_sensor_available = False
         self._power_threshold = power_threshold
         self._tank_full_auto_off = tank_full_auto_off
         self._tank_full_grace_period = tank_full_grace_period
 
-        self._attr_is_on = False
-        self._attr_current_humidity = None
         self._attr_target_humidity = target_humidity
         self._attr_min_humidity = min_humidity
         self._attr_max_humidity = max_humidity
-        self._tolerance = tolerance
+        self._tolerance_low = tolerance_low
+        self._tolerance_high = tolerance_high
 
+        self._attr_is_on = False
+        self._attr_current_humidity = None
         self._current_power = None
         self._socket_active = None
         self._tank_full_auto_off_tripped = False
@@ -249,9 +254,19 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             )
         )
 
+        # restore states
         last_state = await self.async_get_last_state()
+        restored_mode = MODE_DIRECT
         if last_state is not None:
-            self._attr_is_on = last_state.state == STATE_ON
+            #self._attr_is_on = (last_state.state == STATE_ON)
+            m = last_state.attributes.get("mode")
+            if m in self._attr_available_modes:
+                restored_mode = m
+            self._attr_mode = restored_mode
+            # dehumidifier state is default off.
+            # only set dehumidifier state if using hygrostat for power on.
+            if self._attr_mode in (MODE_HYGROSTAT_ON, MODE_HYGROSTAT_ONOFF):
+                self._attr_is_on = (last_state.state == STATE_ON)
             saved_target = last_state.attributes.get("target_humidity")
             if saved_target is not None:
                 self._attr_target_humidity = int(saved_target)
@@ -277,6 +292,30 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         )
 
     @property
+    def _is_below_low_humidity(self):
+        """Return True when current humidity is below low threshold."""
+        humidity_low = (float(self._attr_target_humidity) - float(self._tolerance_low))
+        return bool(
+            self._sensor_entity_id
+            and self._socket_active is not None
+            and self._socket_active == STATE_ON
+            and self._attr_current_humidity is not None
+            and self._attr_current_humidity < humidity_low
+        )
+
+    @property
+    def _is_above_high_humidity(self):
+        """Return True when current humidity is above high threshold."""
+        humidity_high = (float(self._attr_target_humidity) + float(self._tolerance_high))
+        return bool(
+            self._sensor_entity_id
+            and self._socket_active is not None
+            and self._socket_active == STATE_OFF
+            and self._attr_current_humidity is not None
+            and self._attr_current_humidity > humidity_high
+        )
+
+    @property
     def action(self):
         """Return the current running action."""
         if not self._attr_is_on:
@@ -290,15 +329,20 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         """Return extra attributes."""
         attrs = {
             "socket_state": self._socket_active,
-            "power_on_mode": "hygrostat" if (self._sensor_entity_id and self._sensor_power_on) else "direct",
-            "power_off_mode": "hygrostat" if (self._sensor_entity_id and self._sensor_power_off) else "direct",
+            "power_toggle_mode": self._attr_mode,
             "power_toggle_protect": self._power_toggle_protect,
             "power_toggle_countdown": self._power_toggle_countdown,
             "power_on_delay_secs": self._power_on_delay,
             "power_off_delay_secs": self._power_off_delay,
+            "tolerance_low": self._tolerance_low,
+            "tolerance_high": self._tolerance_high,
         }
         if self._last_toggle_time is not None:
             attrs["last_socket_toggle"] = self._last_toggle_time.isoformat()
+
+        if self._sensor_entity_id:
+            attrs["below_low_humidity"] = self._is_below_low_humidity
+            attrs["above_high_humidity"] = self._is_above_high_humidity
 
         if self._power_sensor_entity_id:
             attrs["current_power_w"] = self._current_power
@@ -332,9 +376,9 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         #_LOGGER.debug("get entity state: %s", entity_id)
         cur_state = self.hass.states.get(entity_id)
         if cur_state is None:
-            _LOGGER.warning("get entity state: failed for %s", entity_id)
+            _LOGGER.debug("get entity state: failed for %s", entity_id)
             return None
-        _LOGGER.warning("get entity state: %s is %s", entity_id, cur_state.state)
+        _LOGGER.debug("get entity state: %s is %s", entity_id, cur_state.state)
         if entity_id == self._socket_entity_id:
             self._socket_active = cur_state.state
             self.async_write_ha_state()
@@ -363,27 +407,31 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def _async_set_socket_state(self, turn_on):
-        """Trigger the socket."""
-        action = SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF
+        """Turn on or off the socket."""
+        # try to get the current state
         cur_state = await self._async_get_state(self._socket_entity_id)
         if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            _LOGGER.warning("set socket state: %s failed, cannot get current state", self._socket_entity_id)
+            _LOGGER.debug("set socket state: %s failed, cannot get current state", self._socket_entity_id)
             return
-        if cur_state.state == STATE_ON and action == SERVICE_TURN_ON:
-            _LOGGER.warning(
-                "set socket state: %s set on (socket already on)",
+
+        # set state to ON (turn on), but already in ON state
+        if cur_state.state == STATE_ON and turn_on: 
+            _LOGGER.debug(
+                "set socket state: %s set on, socket already on, not triggered",
                 self._attr_unique_id
             )
             self._socket_active = cur_state.state
             self._last_toggle_time = cur_state.last_changed
             self.async_write_ha_state()
-            await self._async_check_tank_full() # check tank when socket is on
+            # need to check tank full when socket is already on?
+            #await self._async_check_tank_full() # check tank when socket is on
             await self._async_update_dehumidifier_state(socket_state=cur_state)
             return
 
-        if cur_state.state == STATE_OFF and action == SERVICE_TURN_OFF:
-            _LOGGER.warning(
-                "set socket state: %s set off (socket already off)",
+        # set state to OFF (turn off), but already in OFF state
+        if cur_state.state == STATE_OFF and not turn_on:
+            _LOGGER.debug(
+                "set socket state: %s set off, socket already off, not triggered",
                 self._attr_unique_id
             )
             self._socket_active = cur_state.state
@@ -393,57 +441,67 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             await self._async_update_dehumidifier_state(socket_state=cur_state)
             return
 
+        # toggle the state
+        #action = SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF
         _LOGGER.warning(
             "set socket state: %s %s",
             self._attr_unique_id,
-            action
+            "on" if turn_on else "off"
         )
-        # toggle the socket
-        await self.hass.services.async_call(
-            domain="switch",
-            service=action,
-            service_data={"entity_id": self._socket_entity_id},
-            blocking=False,
-        )
-        self._last_toggle_time = dt_util.utcnow()
-        if action == SERVICE_TURN_OFF:
-            self._tank_full_auto_off_tripped = False # reset tank_full_auto_off_tripped
-        self.async_write_ha_state()
-        if action == SERVICE_TURN_ON:
-            await asyncio.sleep(self._tank_full_grace_period)
-            await self._async_check_tank_full() # check tank when socket is on
+        delay = 1 # default immediate toggle
+        if self._power_toggle_protect:
+            # use the socket countdown to toggle the power
+            if turn_on:
+                delay = self._power_on_delay
+            else:
+                delay = self._power_off_delay
+        await self._async_set_socket_toggle_countdown(delay)
+
+        #await self.hass.services.async_call(
+        #    domain="switch",
+        #    service=action,
+        #    service_data={"entity_id": self._socket_entity_id},
+        #    blocking=False,
+        #)
+        #self._last_toggle_time = dt_util.utcnow()
+        #if action == SERVICE_TURN_OFF:
+        #    self._tank_full_auto_off_tripped = False # reset tank_full_auto_off_tripped
+        #self.async_write_ha_state()
+        #if action == SERVICE_TURN_ON:
+        #    await asyncio.sleep(self._tank_full_grace_period)
+        #    await self._async_check_tank_full() # check tank when socket is on
         #await self._async_update_dehumidifier_state()
 
     async def async_turn_off(self, **kwargs):
-        """Disable the dehumidifier controller and optionally turn off the socket."""
+        """Disable the dehumidifier controller, will force turn off the socket."""
         _LOGGER.warning("service turn off: %s", self._attr_unique_id)
 
-        if not self._sensor_power_off:
-            # direct socket power off: dehumidifier off, socket off
-            cur_socket_state = await self._async_get_state(self._socket_entity_id)
-            # check if we can retrieve a usable socket state
-            if cur_socket_state is None or cur_socket_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.warning(
-                    "service turn_off: %s failed, cannot get socket state %s",
-                    self._attr_unique_id, self._socket_entity_id
-                )
-                return
-            # socket state retrieved, check if the socket is already off
-            if cur_socket_state.state == STATE_OFF:
-                _LOGGER.warning(
-                    "service turn_off: %s socket already off",
-                    self._attr_unique_id
-                )
-                return
-            else:
-                # turn the socket off
-                # is socket power toggle protected?
-                if self._power_toggle_protect:
-                    # use the socket countdown to toggle the power off
-                    await self._async_set_socket_toggle_countdown(self._power_off_delay)
-                else:
-                    # power off immediately
-                    await self._async_set_socket_state(False)
+        # dehumidifier off, socket off
+        # check if we can retrieve a usable socket state
+        cur_socket_state = await self._async_get_state(self._socket_entity_id)
+        if cur_socket_state is None or cur_socket_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.error(
+                "service turn_off: %s failed, cannot get socket state %s",
+                self._attr_unique_id, self._socket_entity_id
+            )
+            return
+        # socket state retrieved, check if the socket is already off
+        if cur_socket_state.state == STATE_OFF:
+            _LOGGER.warning(
+                "service turn_off: %s socket already off",
+                self._attr_unique_id
+            )
+            return
+        else:
+            # turn the socket off
+            await self._async_set_socket_state(False)
+            ## is socket power toggle protected?
+            #if self._power_toggle_protect:
+            #    # use the socket countdown to toggle the power off
+            #    await self._async_set_socket_toggle_countdown(self._power_off_delay)
+            #else:
+            #    # power off immediately
+            #    await self._async_set_socket_state(False)
 
         self._attr_is_on = False
         self.async_write_ha_state()
@@ -452,10 +510,11 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         """Enable the dehumidifier controller and optionally turn on the socket."""
         _LOGGER.warning("service turn on: %s", self._attr_unique_id)
 
-        if not self._sensor_power_on:
+        #if not self._sensor_power_on:
+        if self._attr_mode not in (MODE_HYGROSTAT_ON, MODE_HYGROSTAT_ONOFF):
             # direct socket power on: dehumidifier on, socket on
-            cur_socket_state = await self._async_get_state(self._socket_entity_id)
             # check if we can retrieve a usable socket state
+            cur_socket_state = await self._async_get_state(self._socket_entity_id)
             if cur_socket_state is None or cur_socket_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 _LOGGER.warning(
                     "service turn_on: %s failed, cannot get socket state %s",
@@ -472,13 +531,14 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 return
             else:
                 # turn the socket on
-                # is socket power toggle protected?
-                if self._power_toggle_protect:
-                    # use the socket countdown to toggle the power on
-                    await self._async_set_socket_toggle_countdown(self._power_on_delay)
-                else:
-                    # power on immediately
-                    await self._async_set_socket_state(True)
+                await self._async_set_socket_state(True)
+                ## is socket power toggle protected?
+                #if self._power_toggle_protect:
+                #    # use the socket countdown to toggle the power on
+                #    await self._async_set_socket_toggle_countdown(self._power_on_delay)
+                #else:
+                #    # power on immediately
+                #    await self._async_set_socket_state(True)
 
         self._attr_is_on = True
         self.async_write_ha_state()
@@ -492,7 +552,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         if state is None:
             cur_state = await self._async_get_state(self._sensor_entity_id)
             if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "update sensor state failed: %s cannot get current state",
                     self._sensor_entity_id
                 )
@@ -505,17 +565,40 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
 
         try:
             self._attr_current_humidity = float(sensor_state)
+            self.async_write_ha_state()
+            if self._is_below_low_humidity:
+                humidity_low = (float(self._attr_target_humidity) - float(self._tolerance_low))
+                _LOGGER.warning("update sensor state: %s humidity below %.1f",
+                    self._sensor_entity_id,
+                    humidity_low
+                )
+                if self._attr_is_on and self._attr_mode in (MODE_HYGROSTAT_OFF, MODE_HYGROSTAT_ONOFF):
+                    _LOGGER.warning("update sensor state: %s hygrostat triggered socket off",
+                        self._sensor_entity_id
+                    )
+                    await self._async_set_socket_state(False)
+            if self._is_above_high_humidity:
+                humidity_high = (float(self._attr_target_humidity) + float(self._tolerance_high))
+                _LOGGER.warning("update sensor state: %s humidity above %.1f",
+                    self._sensor_entity_id,
+                    humidity_high
+                )
+                if self._attr_is_on and self._attr_mode in (MODE_HYGROSTAT_ON, MODE_HYGROSTAT_ONOFF):
+                    _LOGGER.warning("update sensor state: %s hygrostat triggered socket on",
+                        self._sensor_entity_id
+                    )
+                    await self._async_set_socket_state(True)
+
             #_LOGGER.warning("update sensor state: %s humidity=%s",
             #    self._sensor_entity_id,
             #    self._attr_current_humidity
             #)
         except ValueError:
-            _LOGGER.warning("update sensor state: %s invalid humidity=%s",
+            _LOGGER.debug("update sensor state: %s invalid humidity=%s",
                 self._sensor_entity_id,
                 sensor_state
             )
             self._attr_current_humidity = None
-        finally:
             self.async_write_ha_state()
 
     async def _async_update_power_sensor_state(self, state=None):
@@ -527,7 +610,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         if state is None:
             cur_state = await self._async_get_state(self._power_sensor_entity_id)
             if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "update power sensor state failed: %s cannot get current state",
                     self._power_sensor_entity_id
                 )
@@ -539,18 +622,22 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             power_sensor_state = state.state
 
         try:
-            self._current_power = float(power_sensor_state)
-            _LOGGER.warning("update power sensor state: %s power=%s",
+            _LOGGER.debug("update power sensor state: %s power=%s",
                 self._power_sensor_entity_id,
                 self._current_power
             )
+            self._current_power = float(power_sensor_state)
+            self.async_write_ha_state()
+            if self._current_power == 0.0:
+                #await asyncio.sleep(self._tank_full_grace_period)
+                await self._async_check_tank_full()
+
         except ValueError:
-            _LOGGER.warning("update power sensor state: %s invalid power=%s",
+            _LOGGER.debug("update power sensor state: %s invalid power=%s",
                 self._power_sensor_entity_id,
                 power_sensor_state
             )
             self._current_power = None
-        finally:
             self.async_write_ha_state()
 
     async def _async_update_power_toggle_countdown_state(self, state=None):
@@ -562,7 +649,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         if state is None:
             cur_state = await self._async_get_state(self._power_toggle_countdown_entity_id)
             if cur_state is None or cur_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "update power toggle countdown state failed: %s cannot get current state",
                     self._power_toggle_countdown_entity_id
                 )
@@ -575,12 +662,13 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
 
         try:
             self._power_toggle_countdown = int(countdown_state)
-            _LOGGER.warning("update power toggle countdown state: %s countdown=%s",
-                self._power_toggle_countdown_entity_id,
-                self._power_toggle_countdown
-            )
+            if self._power_toggle_countdown > 0:
+                _LOGGER.warning("update power toggle countdown state: %s countdown=%s",
+                    self._power_toggle_countdown_entity_id,
+                    self._power_toggle_countdown
+                )
         except ValueError:
-            _LOGGER.warning("update power toggle countdown state: %s invalid countdown=%s",
+            _LOGGER.debug("update power toggle countdown state: %s invalid countdown=%s",
                 self._power_toggle_countdown_entity_id,
                 countdown_state
             )
@@ -591,14 +679,15 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
     async def _async_update_dehumidifier_state(self, socket_state):
         """Sync dehumidifer state to socket state."""
         if socket_state.state == STATE_ON:
-            if self._sensor_power_on:
-                _LOGGER.warning(
+            #if self._sensor_power_on:
+            if self._attr_mode in (MODE_HYGROSTAT_ON, MODE_HYGROSTAT_ONOFF):
+                _LOGGER.debug(
                     "sync dehumidifier state: %s hygrostat mode, no sync to %s",
                     self.entity_id, socket_state.state
                 )
                 return
             # update dehumidifer state to on
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "sync dehumidifier state: %s set to %s",
                 self.entity_id, socket_state.state
             )
@@ -606,14 +695,15 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             self.async_write_ha_state()
             return
         if socket_state.state == STATE_OFF:
-            if self._sensor_power_off:
-                _LOGGER.warning(
+            #if self._sensor_power_off:
+            if self._attr_mode in (MODE_HYGROSTAT_OFF, MODE_HYGROSTAT_ONOFF):
+                _LOGGER.debug(
                     "sync dehumidifier state: %s hygrostat mode, no sync to %s",
                     self.entity_id, socket_state.state
                 )
                 return
             # update dehumidifer state to off
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "sync dehumidifier state: %s set to %s",
                 self.entity_id, socket_state.state
             )
@@ -634,7 +724,14 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         if self._socket_active != STATE_ON:
             _LOGGER.warning("check tank full: %s, socket not on", self._attr_unique_id)
             return
-        if self._is_low_power_standby and self._tank_full_auto_off:
+        if not self._tank_full_auto_off:
+            _LOGGER.warning("check tank full: %s, auto-off not enabled", self._attr_unique_id)
+            return
+
+        # grace period to allow power states to update, before checking tank
+        await asyncio.sleep(self._tank_full_grace_period)
+        await self._async_update_power_sensor_state()
+        if self._is_low_power_standby:
             if self._tank_full_auto_off_tripped:
                 _LOGGER.warning("check tank full: %s, tank is full, auto-off already tripped", self._attr_unique_id)
                 return
@@ -646,13 +743,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 self._tank_full_auto_off_tripped = True
                 self.async_write_ha_state()
                 # socket is on, toggle it off
-                # is socket power toggle protected?
-                #if self._power_toggle_protect:
-                #    # use the socket countdown to toggle the power off
-                #    await self._async_set_socket_toggle_countdown(self._power_off_delay)
-                #else:
-                #    # power off immediately
-                #    await self._async_set_socket_state(False)
+                await self._async_set_socket_state(False)
 
     @callback
     async def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -661,13 +752,13 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         old_state = event.data["old_state"]
         new_state = event.data["new_state"]
 
+        # handle socket state change
         if entity_id == self._socket_entity_id:
-            # handle socket state change
             if old_state is None and new_state is None:
-                _LOGGER.warning("socket state change: %s no old/new state", entity_id)
+                _LOGGER.debug("socket state change: %s no old/new state", entity_id)
                 return
             if old_state is None and new_state is not None:
-                _LOGGER.warning("socket state change: %s init new state %s", entity_id, new_state.state)
+                _LOGGER.debug("socket state change: %s init new state %s", entity_id, new_state.state)
                 if new_state.state == STATE_ON:
                     await self._async_set_socket_state(True)
                 if new_state.state == STATE_OFF:
@@ -676,62 +767,68 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 await self._async_update_dehumidifier_state(new_state)
                 return
             if old_state is not None and new_state is None:
-                _LOGGER.warning("socket state change: %s unable to set new state", entity_id)
+                _LOGGER.debug("socket state change: %s unable to set new state", entity_id)
                 return
             if old_state is not None and new_state.state == old_state.state:
-                _LOGGER.warning("socket state change: %s no change", entity_id)
+                _LOGGER.debug("socket state change: %s no change", entity_id)
                 await self._async_update_power_sensor_state()
                 return
             if old_state is not None and new_state.state != old_state.state:
-                _LOGGER.warning("socket state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                if old_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                    _LOGGER.warning("socket state change: %s from %s to %s",
+                        entity_id, old_state.state, new_state.state)
+                await self._async_update_dehumidifier_state(new_state)
                 if new_state.state == STATE_ON:
                     await self._async_set_socket_state(True)
+                    # check tank when socket is turned on
+                    #await asyncio.sleep(self._tank_full_grace_period)
+                    #await self._async_update_power_sensor_state()
+                    await self._async_check_tank_full()
                 if new_state.state == STATE_OFF:
                     await self._async_set_socket_state(False)
-                await self._async_update_power_sensor_state()
-                await self._async_update_dehumidifier_state(new_state)
                 return
 
+        # handle sensor state change
         if self._sensor_entity_id and entity_id == self._sensor_entity_id:
-            # handle sensor state change
             if old_state is None and new_state is None:
-                _LOGGER.warning("sensor state change: %s no old/new state", entity_id)
+                _LOGGER.debug("sensor state change: %s no old/new state", entity_id)
                 return
             if old_state is None and new_state is not None:
-                _LOGGER.warning("sensor state change: %s init new state %s", entity_id, new_state.state)
+                _LOGGER.debug("sensor state change: %s init new state %s", entity_id, new_state.state)
                 await self._async_update_sensor_state(new_state)
                 return
             if old_state is not None and new_state is None:
-                _LOGGER.warning("sensor state change: %s unable to set new state", entity_id)
+                _LOGGER.debug("sensor state change: %s unable to set new state", entity_id)
                 return
             if old_state is not None and new_state == old_state:
-                _LOGGER.warning("sensor state change: %s no change", entity_id)
+                _LOGGER.debug("sensor state change: %s no change", entity_id)
                 return
             if old_state is not None and new_state != old_state:
-                _LOGGER.warning("sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                _LOGGER.debug("sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
                 await self._async_update_sensor_state(new_state)
                 return
 
+        # handle power sensor state change
         if self._power_sensor_entity_id and entity_id == self._power_sensor_entity_id:
-            # handle power sensor state change
             if old_state is None and new_state is None:
-                _LOGGER.warning("power sensor state change: %s no old/new state", entity_id)
+                _LOGGER.debug("power sensor state change: %s no old/new state", entity_id)
                 return
             if old_state is None and new_state is not None:
-                _LOGGER.warning("power sensor state change: %s init new state %s", entity_id, new_state.state)
+                _LOGGER.debug("power sensor state change: %s init new state %s", entity_id, new_state.state)
                 await self._async_update_power_sensor_state(new_state)
                 return
             if old_state is not None and new_state is None:
-                _LOGGER.warning("power sensor state change: %s unable to set new state", entity_id)
+                _LOGGER.debug("power sensor state change: %s unable to set new state", entity_id)
                 return
             if old_state is not None and new_state == old_state:
-                _LOGGER.warning("power sensor state change: %s no change", entity_id)
+                _LOGGER.debug("power sensor state change: %s no change", entity_id)
                 return
             if old_state is not None and new_state != old_state:
-                _LOGGER.warning("power sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                _LOGGER.debug("power sensor state change: %s from %s to %s", entity_id, old_state.state, new_state.state)
                 await self._async_update_power_sensor_state(new_state)
                 return
 
+        # handle socket power toggle countdown state change
         if self._power_toggle_countdown_entity_id and entity_id == self._power_toggle_countdown_entity_id:
             #domain = "number"
             #domain_services = self.hass.services.async_services().get(domain, {})
@@ -739,20 +836,21 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             #_LOGGER.warning("socket services: %s", service_names)
             # handle socket countdown state change
             if old_state is None and new_state is None:
-                _LOGGER.warning("socket countdown change: %s no old/new state", entity_id)
+                _LOGGER.debug("socket countdown change: %s no old/new state", entity_id)
                 return
             if old_state is None and new_state is not None:
-                _LOGGER.warning("socket countdown change: %s init new state %s", entity_id, new_state.state)
+                _LOGGER.debug("socket countdown change: %s init new state %s", entity_id, new_state.state)
                 await self._async_update_power_toggle_countdown_state(new_state)
                 return
             if old_state is not None and new_state is None:
-                _LOGGER.warning("socket countdown change: %s unable to set new state", entity_id)
+                _LOGGER.debug("socket countdown change: %s unable to set new state", entity_id)
                 return
             if old_state is not None and new_state == old_state:
-                _LOGGER.warning("socket countdown change: %s no change", entity_id)
+                _LOGGER.debug("socket countdown change: %s no change", entity_id)
                 return
             if old_state is not None and new_state != old_state:
-                _LOGGER.warning("socket countdown change: %s from %s to %s", entity_id, old_state.state, new_state.state)
+                if old_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                    _LOGGER.warning("socket countdown change: %s from %s to %s", entity_id, old_state.state, new_state.state)
                 await self._async_update_power_toggle_countdown_state(new_state)
                 return
 
