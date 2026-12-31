@@ -33,6 +33,7 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
+    async_track_time_interval,
 )
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
@@ -53,6 +54,7 @@ CONF_POWER_THRESHOLD = "power_threshold"
 
 CONF_TANK_FULL_AUTO_OFF = "tank_full_auto_off"
 CONF_TANK_FULL_GRACE_PERIOD = "tank_full_grace_period"
+CONF_TANK_FULL_CHECK_INTERVAL = "tank_full_check_interval"
 
 CONF_SENSOR_ENTITY_ID = "sensor_entity_id"
 CONF_TARGET_HUMIDITY = "target_humidity"
@@ -70,6 +72,7 @@ DEFAULT_POWER_OFF_DELAY = 120
 DEFAULT_POWER_THRESHOLD = 5
 DEFAULT_TANK_FULL_AUTO_OFF = True
 DEFAULT_TANK_FULL_GRACE_PERIOD = 60
+DEFAULT_TANK_FULL_CHECK_INTERVAL = timedelta(seconds=60)
 DEFAULT_TARGET_HUMIDITY = 50
 DEFAULT_MIN_HUMIDITY = 30
 DEFAULT_MAX_HUMIDITY = 80
@@ -134,6 +137,9 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(CONF_TANK_FULL_GRACE_PERIOD, default=DEFAULT_TANK_FULL_GRACE_PERIOD): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=120)
         ),
+        vol.Optional(
+            CONF_TANK_FULL_CHECK_INTERVAL, default=DEFAULT_TANK_FULL_CHECK_INTERVAL
+        ): cv.time_period,
     }
 )
 
@@ -158,6 +164,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
                 power_threshold=config.get(CONF_POWER_THRESHOLD),
                 tank_full_auto_off=config.get(CONF_TANK_FULL_AUTO_OFF),
                 tank_full_grace_period=config.get(CONF_TANK_FULL_GRACE_PERIOD),
+                tank_full_check_interval=config.get(CONF_TANK_FULL_CHECK_INTERVAL),
                 target_humidity=config.get(CONF_TARGET_HUMIDITY),
                 min_humidity=config.get(CONF_MIN_HUMIDITY),
                 max_humidity=config.get(CONF_MAX_HUMIDITY),
@@ -196,6 +203,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         power_threshold,
         tank_full_auto_off,
         tank_full_grace_period,
+        tank_full_check_interval,
         target_humidity,
         min_humidity,
         max_humidity,
@@ -220,6 +228,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         self._power_threshold = power_threshold
         self._tank_full_auto_off = tank_full_auto_off
         self._tank_full_grace_period = tank_full_grace_period
+        self._tank_full_check_interval = tank_full_check_interval
 
         self._attr_target_humidity = target_humidity
         self._attr_min_humidity = min_humidity
@@ -250,7 +259,18 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         # register callback and react to state changes
         self.async_on_remove(
             async_track_state_change_event(
-                self.hass, entities_to_track, self._async_state_changed
+                self.hass,
+                entities_to_track,
+                self._async_state_changed
+            )
+        )
+
+        # tank_full_check: register callback to be run every interval
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass,
+                self._async_check_tank_full,
+                self._tank_full_check_interval
             )
         )
 
@@ -670,31 +690,36 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             self.async_write_ha_state()
             return
 
-    async def _async_check_tank_full(self):
-        """Check if tank is full, turn off socket."""
+    async def _async_check_tank_full(self, now):
+        """Periodic tank full auto-off check."""
         # check socket state first
         if (
             self._socket_active is None
             or self._socket_active in (STATE_UNAVAILABLE, STATE_UNKNOWN)
         ):
             _LOGGER.warning(
-                "check tank full: %s, socket %s",
-                self._attr_unique_id,
-                self._socket_active
+                "check tank full: %s, cannot get socket state",
+                self._attr_unique_id
             )
             return
+
         if self._socket_active != STATE_ON:
-            _LOGGER.warning("check tank full: %s, socket not on",
-                self._attr_unique_id)
-            return
-        if not self._tank_full_auto_off:
-            _LOGGER.warning("check tank full: %s, auto-off not enabled",
-                self._attr_unique_id)
+            _LOGGER.warning(
+                "check tank full: %s, socket is off",
+                self._attr_unique_id
+            )
             return
 
-        # grace period to allow power states to update, before checking tank
-        await asyncio.sleep(self._tank_full_grace_period)
-        await self._async_update_power_sensor_state()
+        if not self._tank_full_auto_off:
+            _LOGGER.warning(
+                "check tank full: %s, auto-off not enabled",
+                self._attr_unique_id
+            )
+            return
+
+        ## grace period to allow power states to update, before checking tank
+        #await asyncio.sleep(self._tank_full_grace_period)
+        #await self._async_update_power_sensor_state()
         if self._is_low_power_standby:
             if self._tank_full_auto_off_tripped:
                 _LOGGER.warning(
@@ -711,9 +736,13 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                 self.async_write_ha_state()
                 # socket is on, toggle it off
                 await self._async_set_socket_state(False)
+        else:
+            _LOGGER.warning(
+                "check tank full: %s, tank is not full",
+                self._attr_unique_id
+            )
 
-    @callback
-    def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
+    async def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle state changes."""
         entity_id = event.data["entity_id"]
         old_state = event.data["old_state"]
@@ -757,7 +786,7 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                     # check tank when socket is turned on
                     #await asyncio.sleep(self._tank_full_grace_period)
                     #await self._async_update_power_sensor_state()
-                    await self._async_check_tank_full()
+                    #await self._async_check_tank_full()
                 if new_state.state == STATE_OFF:
                     await self._async_set_socket_state(False)
                 return
