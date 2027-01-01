@@ -1,6 +1,5 @@
 """Support for a dehumidifier wrapping a switch (power socket) entity."""
-from datetime import datetime, timedelta
-import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 import voluptuous as vol
 
@@ -241,7 +240,12 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
         self._current_power = None
         self._socket_active = None
         self._tank_full_auto_off_tripped = False
+        self._last_tank_full_check = None
         self._last_toggle_time = None
+        self._last_socket_on = None
+        self._last_socket_off = None
+        self._socket_on_duration = None
+        self._socket_off_duration = None
 
     async def async_added_to_hass(self):
         """Run when entity is added to Home Assistant."""
@@ -287,10 +291,38 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             # only set dehumidifier state if using hygrostat for power on.
             if self._attr_mode in (MODE_HYGROSTAT_ON, MODE_HYGROSTAT_ONOFF):
                 self._attr_is_on = (last_state.state == STATE_ON)
+
+            raw_ts = last_state.attributes.get("last_socket_on")
+            if isinstance(raw_ts, str):
+                parsed = dt_util.parse_datetime(raw_ts)
+                if parsed is not None:
+                    self._last_socket_on = dt_util.as_utc(parsed)
+            elif isinstance(raw_ts, datetime):
+                self._last_socket_on = dt_util.as_utc(raw_ts)
+            self._socket_on_duration = last_state.attributes.get("socket_on_duration")
+
+            raw_ts = last_state.attributes.get("last_socket_off")
+            if isinstance(raw_ts, str):
+                parsed = dt_util.parse_datetime(raw_ts)
+                if parsed is not None:
+                    self._last_socket_off = dt_util.as_utc(parsed)
+            elif isinstance(raw_ts, datetime):
+                self._last_socket_off = dt_util.as_utc(raw_ts)
+            self._socket_off_duration = last_state.attributes.get("socket_off_duration")
+
+            raw_ts = last_state.attributes.get("last_tank_full_check")
+            if isinstance(raw_ts, str):
+                parsed = dt_util.parse_datetime(raw_ts)
+                if parsed is not None:
+                    self._last_tank_full_check = dt_util.as_utc(parsed)
+            elif isinstance(raw_ts, datetime):
+                self._last_tank_full_check = dt_util.as_utc(raw_ts)
+            self._tank_full_auto_off_tripped = last_state.attributes.get("tank_full_auto_off_tripped", False)
+
             saved_target = last_state.attributes.get("target_humidity")
             if saved_target is not None:
                 self._attr_target_humidity = int(saved_target)
-            self._tank_full_auto_off_tripped = last_state.attributes.get("tank_full_auto_off_tripped", False)
+
             self.async_write_ha_state()
 
     @property
@@ -347,6 +379,15 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
     @property
     def extra_state_attributes(self):
         """Return extra attributes."""
+        def format_seconds_hms(seconds):
+            try:
+                s = int(seconds)
+                hours, remainder = divmod(s, 3600)
+                mins, secs =divmod(remainder, 60)
+                return f"{hours:02d}:{mins:02d}:{secs:02d}"
+            except:
+                return None
+
         attrs = {
             "socket_state": self._socket_active,
             "power_toggle_mode": self._attr_mode,
@@ -356,9 +397,15 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             "power_off_delay_secs": self._power_off_delay,
             "tolerance_low": self._tolerance_low,
             "tolerance_high": self._tolerance_high,
+            "socket_on_duration": format_seconds_hms(self._socket_on_duration),
+            "socket_off_duration": format_seconds_hms(self._socket_off_duration),
         }
-        if self._last_toggle_time is not None:
-            attrs["last_socket_toggle"] = self._last_toggle_time.isoformat()
+        if self._last_toggle_time:
+            attrs["last_socket_toggle"] = dt_util.as_local(self._last_toggle_time)
+        if self._last_socket_on:
+            attrs["last_socket_on"] = dt_util.as_local(self._last_socket_on)
+        if self._last_socket_off:
+            attrs["last_socket_off"] = dt_util.as_local(self._last_socket_off)
 
         if self._sensor_entity_id:
             attrs["below_low_humidity"] = self._is_below_low_humidity
@@ -370,6 +417,8 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
             attrs["compressor_running"] = self._is_compressor_drawing_power
             attrs["tank_full"] = self._is_low_power_standby
             attrs["tank_full_auto_off_tripped"] = self._tank_full_auto_off_tripped
+            if self._last_tank_full_check:
+                attrs["last_tank_full_check"] = dt_util.as_local(self._last_tank_full_check)
 
         return attrs
 
@@ -692,6 +741,8 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
 
     async def _async_check_tank_full(self, now):
         """Periodic tank full auto-off check."""
+        self._last_tank_full_check =  dt_util.utcnow()
+        self.async_write_ha_state()
         # check socket state first
         if (
             self._socket_active is None
@@ -782,12 +833,28 @@ class SocketDehumidifier(HumidifierEntity, RestoreEntity):
                         entity_id, old_state.state, new_state.state)
                 await self._async_update_dehumidifier_state(new_state)
                 if new_state.state == STATE_ON:
+                    now = dt_util.utcnow()
+                    if old_state.state == STATE_OFF:
+                        self._last_socket_on = now
+                    if self._last_socket_off:
+                        elapsed = now - self._last_socket_off
+                        if elapsed is not None:
+                            self._socket_off_duration = elapsed.total_seconds()
+                    self.async_write_ha_state()
                     await self._async_set_socket_state(True)
                     # check tank when socket is turned on
                     #await asyncio.sleep(self._tank_full_grace_period)
                     #await self._async_update_power_sensor_state()
                     #await self._async_check_tank_full()
                 if new_state.state == STATE_OFF:
+                    now = dt_util.utcnow()
+                    if old_state.state == STATE_ON:
+                        self._last_socket_off = now
+                    if self._last_socket_on:
+                        elapsed = now - self._last_socket_on
+                        if elapsed is not None:
+                            self._socket_on_duration = elapsed.total_seconds()
+                    self.async_write_ha_state()
                     await self._async_set_socket_state(False)
                 return
 
